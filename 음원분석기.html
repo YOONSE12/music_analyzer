@@ -392,6 +392,8 @@ async function onsetEnvelope(x, sr, onProg) {
   const env = new Float32Array(frames);
   const re = new Float64Array(N), im = new Float64Array(N);
   let prev = new Float64Array(nb), cur = new Float64Array(nb);
+  // 200Hz 아래(킥·베이스)가 새로 터지는 건 4배로 쳐요: 박은 보통 킥과 스네어가 만들고, 하이햇은 잘게 쪼개져 있어서
+  const kLow = Math.round(200 * N / sr);
   for (let f = 0; f < frames; f++) {
     const o = f * H;
     for (let i = 0; i < N; i++) { re[i] = x[o + i] * win[i]; im[i] = 0; }
@@ -401,7 +403,7 @@ async function onsetEnvelope(x, sr, onProg) {
       const m = Math.log1p(10 * Math.sqrt(re[k] * re[k] + im[k] * im[k]));
       cur[k] = m;
       const d = m - prev[k];
-      if (d > 0) s += d;
+      if (d > 0) s += k <= kLow ? 4 * d : d;
     }
     env[f] = f === 0 ? 0 : s;
     const t = prev; prev = cur; cur = t;
@@ -422,14 +424,15 @@ function autocorr(x, maxLag) {
   const L = Math.min(maxLag, n - 1);
   const acf = new Float32Array(L + 1);
   const z = re[0] || 1;
-  for (let l = 0; l <= L; l++) acf[l] = (re[l] / z) * (n / (n - l)); // 길이 보정
+  // 길이 보정(n/(n-l))은 하지 않아요: 긴 간격을 부풀려서 짧은 곡에서 BPM을 절반으로 세게 만들었어요
+  for (let l = 0; l <= L; l++) acf[l] = re[l] / z;
   return acf;
 }
 
 // ---------- 2) 온셋 곡선의 반복 주기 → BPM ----------
 function tempoFromEnvelope(envIn, fps, offsetSec) {
   const n = envIn.length;
-  if (n < fps * 4) return null;
+  if (n < fps * 1.5) return null;
   const w = Math.max(1, Math.round(0.4 * fps));
   const cs = new Float64Array(n + 1);
   for (let i = 0; i < n; i++) cs[i + 1] = cs[i] + envIn[i];
@@ -446,15 +449,21 @@ function tempoFromEnvelope(envIn, fps, offsetSec) {
     return acf[i] * (1 - fr) + acf[i + 1] * fr;
   };
 
-  // 거친 탐색 (사람이 흔히 느끼는 120 근처를 조금 선호)
+  // 거친 탐색: 1~8박 뒤가 모두 잘 겹치는 빠르기를 찾고, 사람이 흔히 느끼는 120 근처를 선호
   let best = 120, bestS = -Infinity;
   for (let bpm = 55; bpm <= 215; bpm += 0.25) {
     const L = 60 * fps / bpm;
     let s = 0;
-    for (let k = 1; k <= 4; k++) s += at(k * L) / k;
-    const prior = Math.exp(-0.5 * Math.pow(Math.log2(bpm / 118) / 0.9, 2));
+    for (let k = 1; k <= 8; k++) s += at(k * L) / Math.pow(k, 0.4);
+    const prior = Math.exp(-0.5 * Math.pow(Math.log2(bpm / 118) / 0.6, 2));
     if (s * prior > bestS) { bestS = s * prior; best = bpm; }
   }
+  // 셋잇단 하이햇이 많은 곡(트랩 등)은 2/3 빠르기로 잘못 세기 쉬워요.
+  // 1.5배 빠르기도 박이 잘 겹치면(선호 없이 비교해서 90% 이상) 그쪽으로 바꿔요.
+  const comb = bpm => { const L = 60 * fps / bpm; let s = 0; for (let k = 1; k <= 8; k++) s += at(k * L) / Math.pow(k, 0.4); return s; };
+  let up = best * 1.5, upS = -Infinity;
+  for (let v = best * 1.47; v <= best * 1.53; v += 0.05) { const s = comb(v); if (s > upS) { upS = s; up = v; } }
+  if (up <= 215 && upS >= 0.9 * comb(best)) best = up;
   // 정밀 탐색: 여러 박 뒤까지 겹쳐 보며 소수점 단위로 맞춤
   let fine = best, fineS = -Infinity;
   for (let bpm = best * 0.985; bpm <= best * 1.015; bpm += 0.01) {
@@ -492,7 +501,8 @@ async function chromaFromAudio(x, sr, onProg) {
   const win = hann(N);
   const frames = Math.max(0, Math.floor((x.length - N) / H) + 1);
   const re = new Float64Array(N), im = new Float64Array(N), mag = new Float64Array(N / 2);
-  const kmin = Math.ceil(55 / df), kmax = Math.min(N / 2 - 2, Math.floor(3520 / df));
+  // 27Hz(808 같은 낮은 베이스)부터 1800Hz까지: 더 높은 곳은 대부분 배음이라 키를 헷갈리게 해요
+  const kmin = Math.ceil(27 / df), kmax = Math.min(N / 2 - 2, Math.floor(1800 / df));
   const hist = new Float64Array(120); // 10센트 단위, A 기준
   const fh = new Float64Array(120);
   let used = 0;
@@ -508,6 +518,19 @@ async function chromaFromAudio(x, sr, onProg) {
   }
   const bLo = Math.ceil(35 / df), bHi = Math.floor(250 / df);
   const pk = (lo, hi) => { let m = 0; for (let k = lo; k <= hi; k++) if (mag[k] > m) m = mag[k]; return m; };
+  // 봉우리 목록 (주파수 낮은 순): 배음 거르기에 써요
+  const pF = new Float64Array(N / 2), pM = new Float64Array(N / 2);
+  // 이 봉우리가 더 낮은 봉우리의 3·5·6·7·9·10번째 배음이면 빼요.
+  // (3배음은 5도 위, 5배음은 장3도 위 음으로 들려서, 그대로 두면 Cm을 Gm으로, 단조를 장조로 잘못 읽어요)
+  // 오차는 ±0.4%만 봐요: 평균율 장3도는 5배음과 0.8% 어긋나서, 이렇게 해야 진짜 코드 음은 남아요
+  const OVERTONES = [3, 5, 6, 7, 9, 10];
+  const isOvertone = (freq, b, np) => {
+    for (const h of OVERTONES) {
+      const t = freq / h; if (t < 27) break;
+      for (let i = 0; i < np && pF[i] <= t * 1.004; i++) if (pF[i] >= t * 0.996 && pM[i] >= 0.1 * b) return true;
+    }
+    return false;
+  };
   const bassFrames = [];
   for (let f = 0; f < frames; f++) {
     const o = f * H;
@@ -523,19 +546,23 @@ async function chromaFromAudio(x, sr, onProg) {
       }
       const thr = mmax * 0.02;
       fh.fill(0);
-      let fmax = 0;
-      for (let k = kmin; k <= kmax; k++) {
+      let fmax = 0, np = 0;
+      for (let k = Math.max(2, kmin); k <= kmax; k++) {
         const b = mag[k];
         if (b > thr && b > mag[k - 1] && b >= mag[k + 1]) {
           const a = Math.log(mag[k - 1] + 1e-12), c = Math.log(mag[k + 1] + 1e-12), lb = Math.log(b);
           const den = a - 2 * lb + c;
-          const p = den < 0 ? 0.5 * (a - c) / den : 0;
-          const freq = (k + p) * df;
-          const cents = 1200 * Math.log2(freq / 440);
-          const pos = ((cents / 10) % 120 + 120) % 120;
-          const i0 = Math.floor(pos) % 120, fr = pos - Math.floor(pos);
-          fh[i0] += b * (1 - fr); fh[(i0 + 1) % 120] += b * fr;
+          pF[np] = (k + (den < 0 ? 0.5 * (a - c) / den : 0)) * df; pM[np++] = b;
         }
+      }
+      for (let j = 0; j < np; j++) {
+        const freq = pF[j], b = pM[j];
+        if (isOvertone(freq, b, j)) continue;
+        const w = Math.pow(b, 1.5); // 큰 소리에 더 무게 (작은 잡음 봉우리 영향 줄임)
+        const cents = 1200 * Math.log2(freq / 440);
+        const pos = ((cents / 10) % 120 + 120) % 120;
+        const i0 = Math.floor(pos) % 120, fr = pos - Math.floor(pos);
+        fh[i0] += w * (1 - fr); fh[(i0 + 1) % 120] += w * fr;
       }
       for (let i = 0; i < 120; i++) if (fh[i] > fmax) fmax = fh[i];
       if (fmax > 0) { for (let i = 0; i < 120; i++) hist[i] += fh[i] / fmax; used++; }
@@ -1126,7 +1153,7 @@ function render(res, isExample) {
       `박자를 반으로 세면 ${fmtBpm(t.bpm / 2)}, 두 배로 세면 ${fmtBpm(t.bpm * 2)}`;
   } else {
     $('bpmVal').textContent = '—'; $('bpmFeel').textContent = '노래가 너무 짧아요';
-    $('bpmHint').textContent = '4초 넘는 파일을 넣어 주세요';
+    $('bpmHint').textContent = '2초 넘는 파일을 넣어 주세요';
   }
 
   if (res.key) {
@@ -1136,7 +1163,9 @@ function render(res, isExample) {
     $('keyMode').textContent = k.minor ? 'minor' : 'major';
     $('keyFeel').textContent = (k.minor ? KO_MIN : KO_MAJ)[k.pc] + (k.minor ? '단조 · 살짝 어두운 느낌' : '장조 · 밝은 느낌');
     $('keySig').innerHTML = keySigText(k);
-    $('keyHint').textContent = res.key.confidence === 'low' ? '확실하지 않아요' : '';
+    const k2 = res.key.cands[1];
+    $('keyHint').textContent = (res.key.confidence === 'low' ? '확실하지 않아요. ' : '') +
+      (k2 ? `다음 후보는 ${(k2.minor ? NOTE_MIN : NOTE_MAJ)[k2.pc]} ${k2.minor ? 'minor' : 'major'}` : '');
   } else {
     flats = false; $('keySig').textContent = '';
     $('keyVal').textContent = '—'; $('keyMode').textContent = '';
