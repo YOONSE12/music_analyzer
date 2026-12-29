@@ -456,7 +456,7 @@ async function melodyNotes(x, sr, onProg) {
   return out.filter(n => n.midi >= 24 && n.midi <= 108);
 }
 
-// ---------- 코드: 박마다 들리는 음 분포를 코드 모양과 맞춰 보고, 코드 진행을 블록 화음으로 ----------
+// ---------- 코드: 마디마다 들리는 음 분포와 베이스로 원곡 진행을 찾고, 그걸 바탕으로 8마디 코드를 만들어요 ----------
 async function chordNotes(x, sr, info, onProg) {
   info = info || {};
   const N = 4096, H = 1024, df = sr / N, nb = N / 2;
@@ -528,77 +528,168 @@ async function chordNotes(x, sr, info, onProg) {
   const chords = [];
   for (let r = 0; r < 12; r++) for (const [q, iv] of [['', [0, 4, 7]], ['m', [0, 3, 7]]]) chords.push({ root: r, q, pcs: iv.map(v => (r + v) % 12) });
   const k = info.key && info.key.cands[0];
-  const dia = new Set();
-  if (k) {
-    const list = k.minor ? [[0, 'm'], [3, ''], [5, 'm'], [7, 'm'], [7, ''], [8, ''], [10, '']] : [[0, ''], [2, 'm'], [4, 'm'], [5, ''], [7, ''], [9, 'm']];
-    for (const [d, q] of list) dia.add(((k.pc + d) % 12) + q);
-  }
   const segs = info.bass && info.bass.segments;
   const bassAt = t => { if (!segs) return -1; for (const s of segs) if (t < s.end) return s.pc; return -1; };
-  const tw = 1 / Math.sqrt(3);
-  const S = chords.length, score = [];
-  for (let i = 0; i < B; i++) {
-    const c = chroma[i], row = new Float64Array(S + 1), bp = bassAt((bounds[i] + bounds[i + 1]) / 2);
+  // 마디 첫 박: 소리 색깔과 베이스가 가장 크게 바뀌는 박
+  let ph = 0, most = -1;
+  for (let c = 0; c < 4; c++) {
+    let n = 0, cnt = 0;
+    for (let i = c || 4; i < B; i += 4) {
+      let dot = 0; for (let p = 0; p < 12; p++) dot += chroma[i][p] * chroma[i - 1][p];
+      n += 1 - dot; cnt++;
+      const b1 = bassAt((bounds[i] + bounds[i + 1]) / 2), b0 = bassAt((bounds[i - 1] + bounds[i]) / 2);
+      if (b1 >= 0 && b0 >= 0 && b1 !== b0) n += 0.5;
+    }
+    if (cnt && n / cnt > most) { most = n / cnt; ph = c; }
+  }
+  // 마디마다: 그 마디에 들린 음 분포와 베이스 음으로 코드마다 점수를 매겨요
+  const S = chords.length, nBars = Math.max(0, Math.floor((B - ph) / 4)), barScores = [];
+  for (let b = 0; b < nBars; b++) {
+    const i0 = ph + b * 4, c = new Float64Array(12);
+    let en = 0;
+    for (let j = 0; j < 4; j++) { const w = j === 0 ? 1.5 : 1; for (let p = 0; p < 12; p++) c[p] += w * chroma[i0 + j][p]; en += bEn[i0 + j]; }
+    if (en / 4 < quiet) { barScores.push(null); continue; }
+    let nrm = 0; for (let p = 0; p < 12; p++) nrm += c[p] * c[p];
+    nrm = Math.sqrt(nrm * 3) || 1;
+    // 베이스가 머문 시간 (첫 박은 두 배로)
+    const bw = new Float64Array(12), ta = bounds[i0], tb = bounds[i0 + 4], t1 = bounds[i0 + 1];
+    let bt = 0;
+    if (segs) for (const s of segs) {
+      if (s.pc < 0 || s.end <= ta || s.start >= tb) continue;
+      const ov = Math.min(s.end, tb) - Math.max(s.start, ta) + Math.max(0, Math.min(s.end, t1) - Math.max(s.start, ta));
+      bw[s.pc] += ov; bt += ov;
+    }
+    const row = new Float64Array(S);
     for (let j = 0; j < S; j++) {
       const ch = chords[j];
-      let v = 0; for (const p of ch.pcs) v += c[p] * tw;
-      if (dia.has(ch.root + ch.q)) v += 0.05;
-      if (bp === ch.root) v += 0.08; else if (bp >= 0 && ch.pcs.includes(bp)) v += 0.02;
+      let v = 0; for (const p of ch.pcs) v += c[p];
+      v /= nrm;
+      if (bt) v += 0.35 * bw[ch.root] / bt + 0.1 * (bw[ch.pcs[1]] + bw[ch.pcs[2]]) / bt;
       row[j] = v;
     }
-    row[S] = bEn[i] < quiet ? 2 : 0.3; // 조용한 박은 '코드 없음'
-    score.push(row);
+    barScores.push(row);
   }
-  // 자주 바뀌지 않게: 가장 점수가 높은 경로(비터비)
-  const PEN = 0.12, back = [];
-  let prev = score.length ? Float64Array.from(score[0]) : new Float64Array(0);
-  for (let i = 1; i < B; i++) {
-    let bi = 0; for (let j = 1; j <= S; j++) if (prev[j] > prev[bi]) bi = j;
-    const cur = new Float64Array(S + 1), bk = new Int16Array(S + 1);
-    for (let j = 0; j <= S; j++) {
-      const stay = prev[j], jump = prev[bi] - PEN;
-      if (stay >= jump) { cur[j] = stay + score[i][j]; bk[j] = j; } else { cur[j] = jump + score[i][j]; bk[j] = bi; }
+  const res = chordLoop(barScores, chords, k, tp ? tp.bpm : 120);
+  const notes = res ? res.notes : [];
+  const sb = res && res.startBar != null ? ph + res.startBar * 4 : null;
+  notes.chords = res ? res.named : [];
+  notes.loop = res ? { bars: res.bars, len: res.len, mood: res.mood, from: sb == null ? null : bounds[sb], to: sb == null ? null : bounds[Math.min(B, sb + res.bars * 4)] } : null;
+  onProg && onProg(1);
+  return notes;
+}
+
+// ---------- 8마디 코드 만들기 ----------
+// bars: 마디마다 코드 24개의 점수(조용한 마디는 null) · k: 키 · bpm: 빠르기
+// 1) 키 안의 코드 중에서 마디마다 가장 어울리는 코드를 고르고 (같은 코드가 이어지면 살짝 감점)
+// 2) 코드가 잘 움직이면서 곡에서 되풀이되는 8마디를 고르고
+// 3) 장조/단조·빠르기에 맞춰 7th·9th를 입혀  4) 0초부터 시작하는 8마디 블록 화음으로
+function chordLoop(bars, chords, k, bpm) {
+  const S = chords.length, n = bars.length, BARS = 8, STAY = 0.1;
+  const idOf = (root, q) => (((root % 12) + 12) % 12) * 2 + (q === 'm' ? 1 : 0);
+  let cand = chords.map((c, i) => i);
+  if (k) {
+    const list = k.minor ? [[0, 'm'], [3, ''], [5, 'm'], [7, 'm'], [7, ''], [8, ''], [10, '']] : [[0, ''], [2, 'm'], [4, 'm'], [5, ''], [7, ''], [9, 'm']];
+    cand = list.map(([d, q]) => idOf(k.pc + d, q));
+  }
+  // 곡 전체를 한 번에 봐서 마디마다 코드 정하기
+  const C = cand.length, back = [];
+  let prev = null;
+  for (let b = 0; b < n; b++) {
+    const row = bars[b], cur = new Float64Array(C), bk = new Int16Array(C);
+    if (!prev) { for (let j = 0; j < C; j++) { cur[j] = row ? row[cand[j]] : 0; bk[j] = j; } }
+    else {
+      let b1 = 0, b2 = -1;
+      for (let j = 1; j < C; j++) if (prev[j] > prev[b1]) { b2 = b1; b1 = j; } else if (b2 < 0 || prev[j] > prev[b2]) b2 = j;
+      for (let j = 0; j < C; j++) {
+        if (!row) { cur[j] = prev[j]; bk[j] = j; continue; }
+        const o = j === b1 ? b2 : b1, stay = prev[j] - STAY, jump = o >= 0 ? prev[o] : -Infinity;
+        if (stay >= jump) { cur[j] = stay + row[cand[j]]; bk[j] = j; } else { cur[j] = jump + row[cand[j]]; bk[j] = o; }
+      }
     }
     back.push(bk); prev = cur;
   }
-  const path = new Array(B);
-  if (B) {
-    let bi = 0; for (let j = 1; j <= S; j++) if (prev[j] > prev[bi]) bi = j;
-    path[B - 1] = bi;
-    for (let i = B - 1; i > 0; i--) path[i - 1] = back[i - 1][path[i]];
+  const seq = new Array(n);
+  if (n) {
+    let bi = 0; for (let j = 1; j < C; j++) if (prev[j] > prev[bi]) bi = j;
+    for (let b = n - 1; b >= 0; b--) { seq[b] = bars[b] ? cand[bi] : S; bi = back[b][bi]; }
   }
-  const fl = useFlats(k);
-  const progression = [];
-  for (let i = 0; i < B; i++) {
-    const last = progression[progression.length - 1];
-    if (last && last.id === path[i]) last.end = bounds[i + 1];
-    else progression.push({ id: path[i], start: bounds[i], end: bounds[i + 1] });
+  // 8마디 고르기: 코드가 많이 움직이고, 다른 곳에서도 되풀이되는 구간
+  let start = 0, top = -Infinity;
+  const tonic = k ? idOf(k.pc, k.minor ? 'm' : '') : -1;
+  for (let s = 0; s + BARS <= n; s++) {
+    let empty = 0, moves = 0, rep = 0, cnt = 0;
+    for (let j = 0; j < BARS; j++) { if (seq[s + j] === S) empty++; else if (seq[s + j] !== seq[s + (j + BARS - 1) % BARS]) moves++; }
+    for (let t = 0; t + BARS <= n; t++) {
+      if (Math.abs(t - s) < BARS) continue;
+      let m = 0;
+      for (let j = 0; j < BARS; j++) if (seq[s + j] !== S && seq[s + j] === seq[t + j]) m++;
+      rep += m / BARS; cnt++;
+    }
+    const sc = (cnt ? rep / cnt : 0) + 0.8 * moves / BARS - 2 * empty / BARS + (seq[s] === tonic ? 0.05 : 0);
+    if (sc > top) { top = sc; start = s; }
   }
-  // 음 배치: 근음은 낮게, 3화음은 앞 코드와 가깝게 자리 바꿈
-  const notes = [], named = [];
-  let prevV = [60, 64, 67];
-  for (const seg of progression) {
-    if (seg.id === S) continue;
-    const ch = chords[seg.id];
-    const name = nameOf(ch.root, fl) + ch.q;
-    named.push({ start: seg.start, end: seg.end, name });
+  let win = [], startBar = null;
+  const src = j => (n >= BARS ? start + j : j % n);
+  if (seq.some(v => v !== S)) {
+    for (let j = 0; j < BARS; j++) win.push(seq[src(j)]);
+    startBar = n >= BARS ? start : 0;
+    // 빈 마디는 앞 코드로 채워요
+    for (let j = 0; j < BARS; j++) if (win[j] === S) { let q = j; for (let m = 0; m < BARS && win[q] === S; m++) q = (q + BARS - 1) % BARS; win[j] = win[q]; }
+    // 같은 코드가 세 마디째 이어지면, 그 마디에 두 번째로 어울리는 코드로 바꿔요
+    for (let j = 2; j < BARS; j++) if (win[j] === win[j - 1] && win[j] === win[j - 2]) {
+      const row = bars[src(j)]; if (!row) continue;
+      let alt = -1;
+      for (const id of cand) if (id !== win[j] && (alt < 0 || row[id] > row[alt])) alt = id;
+      if (alt >= 0) win[j] = alt;
+    }
+  } else {
+    // 코드를 못 들었으면 키에서 가장 흔한 진행으로
+    if (!k) return null;
+    const tpl = k.minor ? [[0, 'm'], [8, ''], [3, ''], [10, '']] : [[0, ''], [7, ''], [9, 'm'], [5, '']];
+    for (let j = 0; j < BARS; j++) { const [d, q] = tpl[j % 4]; win.push(idOf(k.pc + d, q)); }
+  }
+  // 분위기: 느리면 9th까지, 보통이면 7th, 빠르면 3화음 그대로
+  const tier = bpm < 96 ? 0 : bpm <= 128 ? 1 : 2;
+  const IV = { '': [0, 4, 7], m: [0, 3, 7], maj7: [0, 4, 7, 11], m7: [0, 3, 7, 10], 7: [0, 4, 7, 10], maj9: [0, 4, 7, 11, 14], m9: [0, 3, 7, 10, 14] };
+  const colour = ch => {
+    if (!k || tier === 2) return ch.q;
+    const d = (ch.root - k.pc + 12) % 12, slow = tier === 0;
+    if (!k.minor) {
+      if (ch.q === 'm') return d === 9 && slow ? 'm9' : 'm7';
+      return d === 0 ? (slow ? 'maj9' : 'maj7') : d === 5 ? 'maj7' : '';
+    }
+    if (ch.q === 'm') return d === 0 && slow ? 'm9' : 'm7';
+    return d === 3 || d === 8 ? 'maj7' : d === 7 ? '7' : d === 10 && slow ? '7' : '';
+  };
+  // 음 배치: 근음은 낮게, 위 화음은 앞 코드와 가깝게 (7th·9th는 위에서 근음을 빼요)
+  // 같은 코드가 이어질 때는 똑같은 자리를 피해서 소리가 조금이라도 움직이게 해요
+  const voice = (pcs, prev, avoid) => {
     let best = null, bd = Infinity;
-    for (let inv = 0; inv < 3; inv++) for (let oct = 4; oct <= 6; oct++) {
-      const v = []; let b = oct * 12 + ch.pcs[inv];
-      for (let q = 0; q < 3; q++) { const p = ch.pcs[(inv + q) % 3]; while (b % 12 !== p) b++; v.push(b); b++; }
-      if (v[0] < 53 || v[2] > 79) continue;
-      const d = v.reduce((a, m, q) => a + Math.abs(m - prevV[q]), 0) + Math.abs(v[0] - 60) * 0.3;
+    for (let inv = 0; inv < pcs.length; inv++) for (let oct = 4; oct <= 6; oct++) {
+      const v = []; let b = oct * 12 + pcs[inv];
+      for (let q = 0; q < pcs.length; q++) { const pc = pcs[(inv + q) % pcs.length]; while (b % 12 !== pc) b++; v.push(b); b++; }
+      const lo = v[0], hi = v[v.length - 1];
+      if (lo < 52 || hi > 81 || (avoid && prev && v.join() === prev.join())) continue;
+      const mean = v.reduce((a, m) => a + m, 0) / v.length;
+      const d = (prev ? Math.abs(hi - prev[prev.length - 1]) + 0.5 * Math.abs(lo - prev[0]) : 0) + 0.2 * Math.abs(mean - 64);
       if (d < bd) { bd = d; best = v; }
     }
-    prevV = best;
-    const st = seg.start, en = Math.max(st + 0.1, seg.end - 0.02);
+    return best || pcs.map(pc => 60 + pc);
+  };
+  const fl = useFlats(k), beat = 60 / bpm, notes = [], named = [];
+  let prevV = null;
+  for (let b = 0; b < BARS; b++) {
+    const ch = chords[win[b]], q = colour(ch);
+    const pcs = IV[q].map(v => (ch.root + v) % 12);
+    prevV = voice(pcs.length > 3 ? pcs.slice(1) : pcs, prevV, b > 0 && win[b] === win[b - 1]);
+    const st = b * 4 * beat, en = (b + 1) * 4 * beat;
+    named.push({ start: st, end: en, name: nameOf(ch.root, fl) + q, bar: b });
     notes.push({ start: st, end: en, midi: 40 + ((ch.root - 4 + 12) % 12), vel: 88 });
-    for (const m of best) notes.push({ start: st, end: en, midi: m, vel: 78 });
+    for (const m of prevV) notes.push({ start: st, end: en, midi: m, vel: 78 });
   }
   notes.sort((a, b) => a.start - b.start || a.midi - b.midi);
-  notes.chords = named;
-  onProg && onProg(1);
-  return notes;
+  const mood = !k ? '' : (k.minor ? '단조' : '장조') + ' · ' + ['느린 곡이라 7th·9th를 넣었어요', '보통 빠르기라 7th를 넣었어요', '빠른 곡이라 3화음으로 깔끔하게 했어요'][tier];
+  return { notes, named, bars: BARS, len: BARS * 4 * beat, startBar, mood };
 }
 
 // ---------- 베이스: 이미 찾은 베이스 진행을 그대로 음표로 ----------
@@ -662,7 +753,7 @@ function zipOne(name, data) {
   return out;
 }
 
-if (typeof module !== 'undefined' && module.exports) Object.assign(module.exports, { melodyNotes, chordNotes, bassNotes, buildMidi, zipOne });
+if (typeof module !== 'undefined' && module.exports) Object.assign(module.exports, { melodyNotes, chordNotes, chordLoop, bassNotes, buildMidi, zipOne });
 
 // ===== 베이스 따라가기 (정밀판) =====
 // 1) 낮은 음역만 잘게(0.05초 간격) 보고  2) 드럼처럼 짧게 치고 사라지는 소리는 걸러내고
@@ -762,7 +853,7 @@ if (typeof module !== 'undefined' && module.exports) Object.assign(module.export
 async function runAnalysisTask(m, onProg) {
   if (m.cmd === 'analyze') return analyzeSamples(m.x, m.sr, onProg);
   if (m.cmd === 'melody') return melodyNotes(m.x, m.sr, onProg);
-  if (m.cmd === 'chord') { const n = await chordNotes(m.x, m.sr, m.info, onProg); return { notes: Array.from(n), chords: n.chords }; }
+  if (m.cmd === 'chord') { const n = await chordNotes(m.x, m.sr, m.info, onProg); return { notes: Array.from(n), chords: n.chords, loop: n.loop }; }
   throw new Error('unknown task');
 }
 // 백그라운드 작업(Web Worker)으로 실행될 때: 메시지를 받아 계산하고 결과를 돌려줌

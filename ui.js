@@ -497,9 +497,12 @@ function resetMidi(x, name) {
   document.querySelectorAll('#modes button').forEach(b => { b.disabled = false; b.setAttribute('aria-pressed', 'false'); });
 }
 // 박자에 맞추기를 켜면 16분음표 칸에 맞춰 옮김
+// 코드는 새로 만든 8마디라서 노래 길이가 아니라 8마디 길이로 그려요
+const loopOf = () => (midiMode === 'chord' && midiCache.chord && midiCache.chord.loop) || null;
+const spanOf = () => { const l = loopOf(); return l ? l.len : duration; };
 function shaped() {
   const notes = midiCache[midiMode] || [], tp = current && current.tempo;
-  if (!$('quant').checked || !tp) return notes;
+  if (!$('quant').checked || !tp || loopOf()) return notes; // 코드는 이미 박자에 딱 맞아요
   const g = 60 / tp.bpm / 4, o = tp.beatOffset % (60 / tp.bpm);
   return notes.map(n => {
     const s = Math.max(0, Math.round((n.start - o) / g) * g + o);
@@ -508,7 +511,7 @@ function shaped() {
 }
 function drawRoll() {
   const [ctx, w, h] = prep(roll);
-  const notes = shaped();
+  const notes = shaped(), duration = spanOf();
   if (!notes.length || !duration) return;
   const cs = getComputedStyle(document.documentElement), acc = cs.getPropertyValue('--accent').trim(), ink = cs.getPropertyValue('--ink').trim();
   let lo = 127, hi = 0;
@@ -537,11 +540,18 @@ function drawRoll() {
   }
   if (now >= 0) { ctx.fillStyle = ink; ctx.fillRect(now / duration * w, 0, 1.5, h); }
 }
+// 마디마다 | 로 나눠서 보여 줘요
+function chordText(ch, loop) {
+  const bars = [];
+  for (const c of ch) (bars[c.bar] || (bars[c.bar] = [])).push(c.name);
+  const src = loop && loop.from != null ? `원곡 ${fmtTime(loop.from)}–${fmtTime(loop.to)} 진행을 바탕으로 만든` : '키에 맞춰 만든';
+  return `${src} 8마디 코드예요${loop && loop.mood ? ` (${loop.mood})` : ''}: ${bars.map(b => b.join(' ')).join(' | ')}`;
+}
 function midiInfo() {
   const n = (midiCache[midiMode] || []).length;
   const ch = midiMode === 'chord' && midiCache.chord && midiCache.chord.chords;
   $('midiInfo').textContent = !n ? '음을 찾지 못했어요. 다른 종류를 골라 보세요.'
-    : ch ? `코드 ${ch.length}번 바뀌어요: ${ch.slice(0, 12).map(c => c.name).join(' → ')}${ch.length > 12 ? ' …' : ''}`
+    : ch ? chordText(ch, midiCache.chord.loop)
     : `${MODE_KO[midiMode]}에서 음 ${n}개를 찾았어요.`;
   $('midiPlay').disabled = $('midiSave').disabled = !n;
   $('dragFl').setAttribute('aria-disabled', String(!n));
@@ -560,7 +570,7 @@ async function pickMode(mode) {
     try {
       if (mode === 'bass') notes = bassNotes(current && current.bass);
       else if (mode === 'melody') notes = await runTask({ cmd: 'melody', x: curX, sr: SR }, onP);
-      else { const r = await runTask({ cmd: 'chord', x: curX, sr: SR, info: current }, onP); notes = Object.assign(r.notes, { chords: r.chords }); }
+      else { const r = await runTask({ cmd: 'chord', x: curX, sr: SR, info: current }, onP); notes = Object.assign(r.notes, { chords: r.chords, loop: r.loop }); }
     } catch (e) { notes = []; }
     if (g !== midiGen) return; // 계산하는 사이에 다른 노래가 들어왔으면 버림
     midiCache[mode] = notes;
@@ -606,7 +616,7 @@ function midiFile() {
   const notes = shaped(); if (!notes.length) return null;
   const tp = current && current.tempo, bpm = tp ? tp.bpm : 120;
   const base = ((curName.replace(/\.[^.]+$/, '') || '노래') + '-' + MODE_KO[midiMode]).replace(/[\\/:*?"<>|]/g, '_');
-  const bytes = buildMidi(notes, bpm, { origin: tp ? tp.beatOffset % (60 / bpm) : 0, quantize: $('quant').checked, name: MODE_KO[midiMode] });
+  const bytes = buildMidi(notes, bpm, { origin: tp && !loopOf() ? tp.beatOffset % (60 / bpm) : 0, quantize: $('quant').checked, name: MODE_KO[midiMode] });
   return { base, bytes };
 }
 // 크롬·엣지는 끌어놓을 때 파일을 함께 건네줄 수 있어요 (FL 스튜디오에 바로 놓기)
